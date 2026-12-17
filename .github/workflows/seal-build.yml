@@ -1,0 +1,118 @@
+# Build and test log4j 1.2.17 the way the project does: `mvn verify` (INSTALL:
+# "built with Maven 2 ... mvn package"), whose test phase runs the Ant
+# regression suite tests/build.xml `runAll` through maven-antrun-plugin.
+# Upstream ships no GitHub Actions CI; this workflow is authored for the fork.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "tests/build.xml target to run instead of runAll (e.g. SocketServer); empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      MAVEN_VERSION: 3.6.3
+      ZULU7: zulu7.56.0.11-ca-jdk7.0.352-linux_x64
+      ZULU7_FILE: /home/runner/zulu7.tar.gz
+      MAVEN_OPTS: -Dhttps.protocols=TLSv1.2 -Xmx1g
+    steps:
+      - uses: actions/checkout@v4
+
+      # The pom targets 1.4 bytecode with maven-compiler-plugin 2.1, antrun 1.2
+      # and Ant 1.6.5; JDK 7 is the newest JDK that still runs that toolchain
+      # (the previous seal built with the maven:3-jdk-7 image).
+      # setup-java's zulu index no longer lists Java 7, so fetch Azul's last
+      # Zulu 7 build (TLS 1.2 capable) from the CDN and install it as a jdkfile.
+      - name: Cache Zulu ${{ env.ZULU7 }}
+        id: jdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/zulu7.tar.gz
+          key: ${{ env.ZULU7 }}
+
+      - name: Download Zulu ${{ env.ZULU7 }}
+        if: steps.jdk-cache.outputs.cache-hit != 'true'
+        run: curl -fsSL "https://cdn.azul.com/zulu/bin/${ZULU7}.tar.gz" -o ~/zulu7.tar.gz
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: ${{ env.ZULU7_FILE }}
+          java-version: "7.0.352"
+          architecture: x64
+          cache: maven
+
+      # Maven 3.9 (runner default) needs Java 8; 3.6.3 is the last line that runs on Java 7.
+      - name: Cache Maven ${{ env.MAVEN_VERSION }}
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven
+          key: apache-maven-${{ env.MAVEN_VERSION }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" -o /tmp/maven.tgz
+          mkdir -p ~/apache-maven
+          tar -xzf /tmp/maven.tgz -C ~/apache-maven --strip-components=1
+
+      # The pom declares the defunct http://download.java.net/maven/2/ repository;
+      # route it to Maven Central so resolution does not try a dead host first.
+      - name: Maven settings
+        run: |
+          echo "$HOME/apache-maven/bin" >> "$GITHUB_PATH"
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>java-net-to-central</id>
+                <mirrorOf>maven2-repository.dev.java.net</mirrorOf>
+                <url>https://repo.maven.apache.org/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
+      - name: Toolchain versions
+        run: |
+          java -version
+          mvn -v
+
+      # Build the jar and run the Ant regression suite (test phase -> tests/build.xml).
+      # maven.site.skip: the pom binds site:site to the package phase (docs only).
+      - name: Build and test
+        run: |
+          set -o pipefail
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B verify -Dmaven.site.skip=true -Dlog4j.tests.target=${{ inputs.test-filter }} 2>&1 | tee build.log
+          else
+            mvn -B verify -Dmaven.site.skip=true 2>&1 | tee build.log
+          fi
+
+      - name: Test summary
+        if: always()
+        run: |
+          if [ ! -f build.log ]; then echo "no build.log: the build did not reach the test phase"; exit 1; fi
+          echo "=== JUnit suites (tests/build.xml via maven-antrun-plugin) ==="
+          # printsummary and the plain formatter both print "Tests run:" per suite;
+          # count only the printsummary line that directly follows "Running <suite>".
+          awk '/\[junit\] Running / { name=$0; sub(/.*Running /,"",name); want=1; next }
+               want && /\[junit\] Tests run:/ { want=0;
+                 line=$0; sub(/.*Tests run: /,"",line); split(line,a,/[ ,]+/);
+                 printf "%-60s Tests run: %d, Failures: %d, Errors: %d\n", name, a[1], a[3], a[5];
+                 run+=a[1]; fail+=a[3]; err+=a[5]; suites++ }
+               END { printf "TOTAL: %d suites, Tests run: %d, Failures: %d, Errors: %d, Passed: %d, Skipped: 0\n", suites, run, fail, err, run-fail-err }' build.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
